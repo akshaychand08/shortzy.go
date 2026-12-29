@@ -26,6 +26,16 @@ type Client struct {
 	Key  string
 	Site string
 	HTTP *http.Client
+
+	Retries    int           // network error, 429 ya 5xx par kitni baar dobara
+	RetryDelay time.Duration // do koshish ke beech ka gap
+	Fallbacks  []Fallback    // main site fail ho to ye, isi order me
+}
+
+// Fallback doosri shortener site aur uski API key.
+type Fallback struct {
+	Site string
+	Key  string
 }
 
 // New client banata hai. site jaise "gplinks.in".
@@ -35,18 +45,51 @@ func New(key, site string) *Client {
 	if site == "" {
 		site = DefaultSite
 	}
-	return &Client{Key: key, Site: site, HTTP: &http.Client{Timeout: 10 * time.Second}}
+	return &Client{
+		Key: key, Site: site,
+		HTTP:       &http.Client{Timeout: 10 * time.Second},
+		Retries:    2,
+		RetryDelay: time.Second,
+	}
 }
 
 // Convert link ko short karta hai. alias khali chhod sakte hain.
+// Main site fail ho to Fallbacks try hote hain.
 func (c *Client) Convert(ctx context.Context, long, alias string) (string, error) {
-	q := url.Values{"api": {c.Key}, "url": {long}}
+	var errs []error
+	sites := append([]Fallback{{Site: c.Site, Key: c.Key}}, c.Fallbacks...)
+	for _, f := range sites {
+		for try := 0; ; try++ {
+			short, retry, err := c.request(ctx, f, long, alias)
+			if err == nil {
+				return short, nil
+			}
+			if !retry || try >= c.Retries {
+				errs = append(errs, fmt.Errorf("%s: %w", f.Site, err))
+				break
+			}
+			select {
+			case <-ctx.Done():
+				return "", ctx.Err()
+			case <-time.After(c.RetryDelay):
+			}
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+	return "", errors.Join(errs...)
+}
+
+// request ek API call karta hai. retry true ho to dobara try karna theek hai.
+func (c *Client) request(ctx context.Context, f Fallback, long, alias string) (short string, retry bool, err error) {
+	q := url.Values{"api": {f.Key}, "url": {long}}
 	if alias != "" {
 		q.Set("alias", alias)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+c.Site+"/api?"+q.Encode(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+f.Site+"/api?"+q.Encode(), nil)
 	if err != nil {
-		return "", errors.New("shortzy: galat site name")
+		return "", false, errors.New("shortzy: galat site name")
 	}
 	res, err := c.HTTP.Do(req)
 	if err != nil {
@@ -55,9 +98,12 @@ func (c *Client) Convert(ctx context.Context, long, alias string) (string, error
 		if errors.As(err, &uerr) {
 			err = uerr.Err
 		}
-		return "", fmt.Errorf("shortzy: %w", err)
+		return "", true, fmt.Errorf("shortzy: %w", err)
 	}
 	defer res.Body.Close()
+	if res.StatusCode == http.StatusTooManyRequests || res.StatusCode >= 500 {
+		return "", true, fmt.Errorf("shortzy: HTTP %d", res.StatusCode)
+	}
 
 	var out struct {
 		Status  string          `json:"status"`
@@ -65,12 +111,12 @@ func (c *Client) Convert(ctx context.Context, long, alias string) (string, error
 		Message json.RawMessage `json:"message"`
 	}
 	if err := json.NewDecoder(res.Body).Decode(&out); err != nil {
-		return "", fmt.Errorf("shortzy: HTTP %d, JSON nahi mila", res.StatusCode)
+		return "", false, fmt.Errorf("shortzy: HTTP %d, JSON nahi mila", res.StatusCode)
 	}
 	if out.Status != "success" || out.Short == "" {
-		return "", fmt.Errorf("shortzy: %s", out.Message)
+		return "", false, fmt.Errorf("shortzy: %s", out.Message)
 	}
-	return out.Short, nil
+	return out.Short, false, nil
 }
 
 // QuickLink API call ke bina quick link banata hai.
