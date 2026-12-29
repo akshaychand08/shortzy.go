@@ -1,7 +1,6 @@
 # shortzy.go
 
 AdLinkFly jaisi URL shortener sites ke liye unofficial Go client.
-Idea: [kevinnadar22/shortzy](https://github.com/kevinnadar22/shortzy) (Python).
 
 ## Install
 
