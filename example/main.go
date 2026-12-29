@@ -6,7 +6,7 @@ import (
 	"log"
 	"os"
 
-	"github.com/akshaychand08/shortzy-go"
+	"github.com/akshaychand08/shortzy.go"
 )
 
 func main() {
